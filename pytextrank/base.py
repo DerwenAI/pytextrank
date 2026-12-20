@@ -33,6 +33,64 @@ else:
 # parameter type annotation for a *stop words* source
 StopWordsLike = typing.Union[ str, pathlib.Path, typing.Dict[str, typing.List[str]] ]
 
+# Results are stored on the Doc so that spaCy's multiprocessing path (`nlp.pipe(..., n_process=N)`)
+# can carry them between processes. spaCy serializes Doc.user_data with msgpack, so only plain
+# data can be stored there: phrases go in as dicts with token offsets and are rebuilt on access.
+# The BaseTextRank object itself is not msgpack-serializable, so it is kept in a small in-process
+# cache (not in user_data); after a worker round-trip, doc._.textrank is None.
+_PHRASES_KEY = "pytextrank.phrases"
+_TEXTRANK_CACHE_SIZE = 64
+_TEXTRANK_CACHE: "OrderedDict[int, typing.Tuple[Doc, typing.Any]]" = OrderedDict()
+
+
+def _phrases_to_data (phrases: typing.List["Phrase"]) -> typing.List[typing.Dict[str, typing.Any]]:
+    """Convert ranked phrases to plain, msgpack-serializable data."""
+    return [
+        {
+            "text": p.text,
+            "count": int(p.count),
+            "rank": float(p.rank),
+            "chunks": [ [ int(c.start), int(c.end) ] for c in p.chunks ],
+        }
+        for p in phrases
+    ]
+
+
+def _phrases_from_data (doc: Doc, data: typing.List[typing.Dict[str, typing.Any]]) -> typing.List["Phrase"]:
+    """Rebuild ranked phrases, with spans on `doc`, from the plain data stored in user_data."""
+    return [
+        Phrase(
+            text = d["text"],
+            chunks = [ Span(doc, start, end) for start, end in d["chunks"] ],
+            count = d["count"],
+            rank = d["rank"],
+        )
+        for d in data
+    ]
+
+
+def _get_phrases (doc: Doc) -> typing.List["Phrase"]:
+    data = doc.user_data.get(_PHRASES_KEY)
+    return [] if data is None else _phrases_from_data(doc, data)
+
+
+def _get_textrank (doc: Doc) -> typing.Any:
+    entry = _TEXTRANK_CACHE.get(id(doc))
+    return None if entry is None or entry[0] is not doc else entry[1]
+
+
+def _cache_textrank (doc: Doc, textrank: typing.Any) -> None:
+    _TEXTRANK_CACHE[id(doc)] = (doc, textrank)
+    _TEXTRANK_CACHE.move_to_end(id(doc))
+    while len(_TEXTRANK_CACHE) > _TEXTRANK_CACHE_SIZE:
+        _TEXTRANK_CACHE.popitem(last=False)
+
+# Register the getter-based extensions at import time, so a parent process that receives a Doc
+# back from a spaCy worker (n_process > 1) can read doc._.phrases. Registering only in __call__
+# is not enough: the parent never runs the component.
+Doc.set_extension("textrank", force=True, getter=_get_textrank)
+Doc.set_extension("phrases", force=True, getter=_get_phrases)
+
 
 @dataclass(order=True, frozen=True)
 class Lemma:
@@ -238,10 +296,10 @@ See: <https://spacy.io/usage/processing-pipelines#pipelines>
     doc:
 a document container, providing the annotations produced by earlier stages of the `spaCy` pipeline
         """
-        Doc.set_extension("textrank", force=True, default=None)
-        Doc.set_extension("phrases", force=True, default=[])
+        Doc.set_extension("textrank", force=True, getter=_get_textrank)
+        Doc.set_extension("phrases", force=True, getter=_get_phrases)
 
-        doc._.textrank = BaseTextRank(
+        textrank = BaseTextRank(
             doc,
             edge_weight = self.edge_weight,
             pos_kept = self.pos_kept,
@@ -250,7 +308,9 @@ a document container, providing the annotations produced by earlier stages of th
             stopwords = self.stopwords,
             )
 
-        doc._.phrases = doc._.textrank.calc_textrank()
+        phrases = textrank.calc_textrank()
+        doc.user_data[_PHRASES_KEY] = _phrases_to_data(phrases)
+        _cache_textrank(doc, textrank)
         return doc
 
 
